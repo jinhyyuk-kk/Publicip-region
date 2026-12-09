@@ -92,23 +92,137 @@ class Adapter:
                                     "bluetooth", "tap-", "wan miniport", "vpn", "docker", "veth"))
 
 
-def _powershell_json(cmd: str):
-    out = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-         f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {cmd} | ConvertTo-Json -Depth 3"],
-        capture_output=True, timeout=30,
-    )
-    text = out.stdout.decode("utf-8", "replace").strip()
-    if not text:
-        return []
-    data = json.loads(text)
-    return data if isinstance(data, list) else [data]
+def _powershell_json(cmd: str, timeout: float = 20):
+    """PowerShell 실행. 멈추거나(WMI 고장 등) 실패하면 None 을 돌려주고 절대 예외를 던지지 않는다."""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; {cmd} | ConvertTo-Json -Depth 3"],
+            capture_output=True, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        text = out.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            return []
+        data = json.loads(text)
+        return data if isinstance(data, list) else [data]
+    except Exception:  # noqa: BLE001  (TimeoutExpired, JSON 오류, powershell 없음 ...)
+        return None
+
+
+# --- Windows: iphlpapi.GetAdaptersAddresses 직접 호출 (PowerShell/WMI 를 거치지 않아 멈추지 않음) ---
+
+IF_TYPE_ETHERNET = 6
+IF_TYPE_LOOPBACK = 24
+IF_TYPE_WIFI = 71
+OPER_STATUS = {1: "Up", 2: "Down", 3: "Testing", 4: "Unknown", 5: "Dormant",
+               6: "NotPresent", 7: "Disconnected"}  # 7 = LowerLayerDown (케이블 빠짐)
+
+
+def _win_adapters_native() -> list[Adapter]:
+    import ctypes
+    from ctypes import wintypes
+
+    class IP_ADAPTER_ADDRESSES(ctypes.Structure):
+        pass
+
+    # 필요한 필드(TransmitLinkSpeed)까지만 정의. 리스트는 Next 포인터로만 따라가므로 충분하다.
+    IP_ADAPTER_ADDRESSES._fields_ = [
+        ("Length", wintypes.ULONG),
+        ("IfIndex", wintypes.DWORD),
+        ("Next", ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
+        ("AdapterName", ctypes.c_char_p),
+        ("FirstUnicastAddress", ctypes.c_void_p),
+        ("FirstAnycastAddress", ctypes.c_void_p),
+        ("FirstMulticastAddress", ctypes.c_void_p),
+        ("FirstDnsServerAddress", ctypes.c_void_p),
+        ("DnsSuffix", ctypes.c_wchar_p),
+        ("Description", ctypes.c_wchar_p),
+        ("FriendlyName", ctypes.c_wchar_p),
+        ("PhysicalAddress", ctypes.c_ubyte * 8),
+        ("PhysicalAddressLength", wintypes.ULONG),
+        ("Flags", wintypes.ULONG),
+        ("Mtu", wintypes.ULONG),
+        ("IfType", wintypes.ULONG),
+        ("OperStatus", ctypes.c_int),
+        ("Ipv6IfIndex", wintypes.DWORD),
+        ("ZoneIndices", wintypes.ULONG * 16),
+        ("FirstPrefix", ctypes.c_void_p),
+        ("TransmitLinkSpeed", ctypes.c_uint64),
+        ("ReceiveLinkSpeed", ctypes.c_uint64),
+    ]
+
+    GetAdaptersAddresses = ctypes.windll.iphlpapi.GetAdaptersAddresses
+    GetAdaptersAddresses.argtypes = [wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p,
+                                     ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
+    GetAdaptersAddresses.restype = wintypes.ULONG
+    flags = 0x2 | 0x4 | 0x8  # SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
+    size = wintypes.ULONG(32 * 1024)
+    for _ in range(5):
+        buf = ctypes.create_string_buffer(size.value)
+        ret = GetAdaptersAddresses(0, flags, None, buf, ctypes.byref(size))
+        if ret == 0:
+            break
+        if ret != 111:  # ERROR_BUFFER_OVERFLOW 이면 size 가 갱신되어 재시도
+            raise OSError(ret, "GetAdaptersAddresses 실패")
+    else:
+        raise OSError(111, "GetAdaptersAddresses 버퍼 부족")
+
+    res = []
+    p = ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES))
+    while p:
+        a = p.contents
+        if a.IfType != IF_TYPE_LOOPBACK:
+            n = min(a.PhysicalAddressLength, 8)
+            mac = ":".join(f"{b:02x}" for b in bytes(a.PhysicalAddress)[:n])
+            desc = a.Description or ""
+            if a.IfType == IF_TYPE_WIFI and "wi-fi" not in desc.lower():
+                desc += " (Wi-Fi)"
+            elif a.IfType != IF_TYPE_ETHERNET:
+                desc += f" (IfType {a.IfType})"   # 터널/PPP 등 → looks_virtual 에서 걸러짐
+            speed = a.TransmitLinkSpeed
+            sp = "" if not speed or speed == 0xFFFFFFFFFFFFFFFF else (
+                f"{speed // 10**9} Gbps" if speed >= 10**9 else f"{speed // 10**6} Mbps")
+            res.append(Adapter(a.FriendlyName or a.AdapterName.decode(errors="replace"), desc,
+                               OPER_STATUS.get(a.OperStatus, str(a.OperStatus)), mac, sp))
+        p = a.Next
+    return res
+
+
+def _oem_decode(b: bytes) -> str:
+    enc = "cp949"
+    try:
+        import ctypes
+        enc = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return b.decode(enc, "replace")
+    except LookupError:
+        return b.decode("cp949", "replace")
+
+
+def netsh_interface_table() -> str:
+    """'사용 안 함' 으로 꺼진 어댑터까지 보여준다 (GetAdaptersAddresses 에는 안 나옴)"""
+    try:
+        r = subprocess.run(["netsh", "interface", "show", "interface"], capture_output=True,
+                           timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return _oem_decode(r.stdout).strip()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def list_adapters() -> list[Adapter]:
     if IS_WINDOWS:
+        try:
+            return _win_adapters_native()
+        except Exception as e:  # noqa: BLE001
+            print(f"  (Windows API 로 어댑터 조회 실패: {e} → PowerShell 로 재시도)")
         rows = _powershell_json(
             "Get-NetAdapter | Select-Object Name,InterfaceDescription,Status,MacAddress,LinkSpeed")
+        if rows is None:
+            print("  (PowerShell 도 응답 없음)")
+            return []
         return [Adapter(r.get("Name") or "", r.get("InterfaceDescription") or "",
                         str(r.get("Status") or ""), norm_mac(r.get("MacAddress")),
                         str(r.get("LinkSpeed") or "")) for r in rows]
@@ -132,17 +246,17 @@ def list_adapters() -> list[Adapter]:
     return res
 
 
-def problem_devices() -> list[str]:
-    """드라이버가 없거나 오류 난 장치 (Windows). 새 PC 에 랜 드라이버가 없으면 여기에 뜬다."""
+def problem_devices() -> list[str] | None:
+    """드라이버가 없거나 오류 난 장치 (Windows). 새 PC 에 랜 드라이버가 없으면 여기에 뜬다.
+    PowerShell/WMI 가 멈추면 None."""
     if not IS_WINDOWS:
         return []
-    try:
-        rows = _powershell_json(
-            "Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' -and "
-            "($_.Class -eq 'Net' -or -not $_.Class -or $_.Class -eq 'Other') } | "
-            "Select-Object FriendlyName,Class,Status")
-    except Exception:  # noqa: BLE001
-        return []
+    rows = _powershell_json(
+        "Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' -and "
+        "($_.Class -eq 'Net' -or -not $_.Class -or $_.Class -eq 'Other') } | "
+        "Select-Object FriendlyName,Class,Status", timeout=25)
+    if rows is None:
+        return None
     return [f"{r.get('FriendlyName') or '(이름 없음)'} [{r.get('Class') or '드라이버 없음'}] {r.get('Status')}"
             for r in rows]
 
@@ -173,11 +287,6 @@ def diagnose_link(adapters: list[Adapter]) -> Adapter | None:
     for a in adapters:
         tag = "무선" if a.looks_wireless else ("가상" if a.looks_virtual else "유선")
         print(f"  - {a.name:<22} [{tag}] 상태={a.status:<12} MAC={a.mac or '-'} {a.speed}")
-    bad = problem_devices()
-    if bad:
-        print("\n  [주의] 드라이버 문제가 있는 장치:")
-        for b in bad:
-            print(f"     · {b}")
 
     wired = [a for a in adapters if not a.looks_wireless and not a.looks_virtual]
     up = [a for a in wired if a.up]
@@ -185,7 +294,26 @@ def diagnose_link(adapters: list[Adapter]) -> Adapter | None:
         a = up[0]
         print(f"\n  [OK] 유선 링크 정상: '{a.name}' (속도 {a.speed or '?'})")
         return a
-    print("\n  [X] 연결된(Up) 유선 어댑터가 없습니다.\n")
+
+    print("\n  [X] 연결된(Up) 유선 어댑터가 없습니다.")
+    if IS_WINDOWS:
+        table = netsh_interface_table()
+        if table:
+            print("\n  Windows 인터페이스 목록 ('사용 안 함' 인 어댑터도 표시):")
+            for line in table.splitlines():
+                print("     " + line)
+        print("\n  장치 관리자 검사 중... (최대 25초)", flush=True)
+        bad = problem_devices()
+        if bad is None:
+            print("  [주의] Windows 장치 관리 기능(PowerShell/WMI)이 응답하지 않습니다.")
+            print("         네트워크 드라이버가 꼬였거나 없는 경우 흔히 생깁니다 → 아래 1번부터 확인하세요.")
+        elif bad:
+            print("  [주의] 드라이버 문제가 있는 장치 (랜 드라이버 미설치 가능성 높음):")
+            for b in bad:
+                print(f"     · {b}")
+        else:
+            print("  드라이버 오류 장치 없음.")
+    print()
     print(LINK_CHECKLIST)
     return None
 

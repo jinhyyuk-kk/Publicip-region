@@ -83,3 +83,28 @@ class TestRecover(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRobustness(unittest.TestCase):
+    def test_powershell_timeout_returns_none(self):
+        """사용자 PC 에서 실제로 난 오류: PowerShell 30초 타임아웃 → 예외 대신 None"""
+        import subprocess
+        from unittest import mock
+        with mock.patch.object(r.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("powershell", 20)):
+            self.assertIsNone(r._powershell_json("Get-NetAdapter"))
+        with mock.patch.object(r.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(r._powershell_json("Get-NetAdapter"))
+
+    @unittest.skipUnless(r.IS_WINDOWS, "Windows 전용")
+    def test_native_matches_get_netadapter(self):
+        """ctypes 구조체 레이아웃 검증: Windows API 결과가 Get-NetAdapter 와 일치해야 함"""
+        native = {a.name: a for a in r._win_adapters_native()}
+        rows = r._powershell_json("Get-NetAdapter | Select-Object Name,Status,MacAddress", timeout=120)
+        self.assertTrue(rows)
+        for row in rows:
+            name = row["Name"]
+            self.assertIn(name, native)
+            self.assertEqual(native[name].mac, r.norm_mac(row["MacAddress"]))
+            if row["Status"] == "Up":
+                self.assertTrue(native[name].up)

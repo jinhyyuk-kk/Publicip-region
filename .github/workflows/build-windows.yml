@@ -36,6 +36,7 @@ jobs:
         run: |
           echo.| dist\StaticIPFinder.exe --check-only > smoke.txt 2>&1
           type smoke.txt
+          findstr /C:"Traceback" smoke.txt && (echo CRASHED & exit 1)
           findstr /C:"Up" smoke.txt || (echo NO ADAPTER LISTED & exit 1)
 
       - name: Smoke test - sniff path without Npcap
