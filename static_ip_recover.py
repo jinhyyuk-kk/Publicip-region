@@ -30,6 +30,21 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+
+def _fix_console_encoding() -> None:
+    """Windows 에서 출력을 파일/파이프로 돌리면 cp1252·cp949 로 인코딩되어 한글·기호에서 죽는 문제 방지"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+_fix_console_encoding()
+
 IS_WINDOWS = platform.system() == "Windows"
 FROZEN = getattr(sys, "frozen", False)
 NPCAP_DLL = r"C:\Windows\System32\Npcap\wpcap.dll"
