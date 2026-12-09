@@ -1,0 +1,59 @@
+name: build-windows-exe
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install pyinstaller scapy
+
+      - name: Unit tests (Windows)
+        run: python -W ignore -m unittest discover -s tests -v
+
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --console --uac-admin --name StaticIPFinder
+          --collect-submodules scapy --hidden-import publicip_finder
+          static_ip_recover.py
+
+      - name: Smoke test - link diagnosis
+        shell: cmd
+        run: |
+          echo.| dist\StaticIPFinder.exe --check-only > smoke.txt 2>&1
+          type smoke.txt
+          findstr /C:"Up" smoke.txt || (echo NO ADAPTER LISTED & exit 1)
+
+      - name: Smoke test - sniff path without Npcap
+        shell: cmd
+        run: |
+          echo n| dist\StaticIPFinder.exe --timeout 3 > smoke2.txt 2>&1
+          type smoke2.txt
+          findstr /C:"Npcap" smoke2.txt || (echo NPCAP CHECK MISSING & exit 1)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StaticIPFinder
+          path: dist/StaticIPFinder.exe
+
+      - name: Publish to release "latest"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest dist/StaticIPFinder.exe --target "$GITHUB_SHA" \
+            --title "StaticIPFinder (Windows)" --notes "Built from $GITHUB_SHA"

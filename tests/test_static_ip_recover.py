@@ -1,0 +1,85 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import static_ip_recover as r  # noqa: E402
+from scapy.all import ARP, BOOTP, DHCP, IP, UDP, Ether  # noqa: E402
+
+MY = "aa:bb:cc:00:00:01"
+GW, GW_MAC = "211.45.10.1", "00:11:22:33:44:55"
+OLD = "211.45.10.37"
+
+
+def arp_req(src_ip, src_mac, dst_ip):
+    return Ether(bytes(Ether(src=src_mac, dst="ff:ff:ff:ff:ff:ff")
+                       / ARP(op=1, psrc=src_ip, hwsrc=src_mac, pdst=dst_ip)))
+
+
+class TestRecover(unittest.TestCase):
+    def build(self):
+        obs = r.Observer({MY}, verbose=False)
+        t = 1000.0
+        # 게이트웨이가 예전 IP 를 1초 간격 3회씩 반복해서 찾음 (응답 없음)
+        for burst in range(4):
+            for k in range(3):
+                obs.handle(arp_req(GW, GW_MAC, OLD), now=t + burst * 30 + k)
+        # 게이트웨이가 살아있는 장비 .20 을 한 번 찾음 → .20 은 스스로 ARP 도 보냄
+        obs.handle(arp_req(GW, GW_MAC, "211.45.10.20"), now=t + 5)
+        obs.handle(arp_req("211.45.10.20", "de:ad:be:ef:00:20", GW), now=t + 6)
+        # .20 이 DNS 질의
+        obs.handle(Ether(bytes(Ether(src="de:ad:be:ef:00:20", dst=GW_MAC)
+                               / IP(src="211.45.10.20", dst="168.126.63.1") / UDP(sport=5555, dport=53))))
+        # 내 PC 가 보낸 것은 무시
+        obs.handle(arp_req("169.254.3.3", MY, "211.45.10.99"), now=t)
+        obs.handle(arp_req("169.254.3.3", MY, "211.45.10.99"), now=t + 1)
+        return obs
+
+    def test_analysis(self):
+        an = r.analyze(self.build())
+        self.assertEqual(an.gateway, GW)
+        self.assertEqual(an.gateway_mac, GW_MAC)
+        self.assertEqual([c.ip for c in an.candidates], [OLD])
+        c = an.candidates[0]
+        self.assertTrue(c.by_gateway)
+        self.assertEqual((c.asks, c.max_burst), (12, 3))
+        self.assertEqual(an.dns, ["168.126.63.1"])
+        self.assertNotIn("211.45.10.99", [x.ip for x in an.candidates])
+        c.probe = "비어있음"
+        self.assertEqual(an.best().ip, OLD)
+
+    def test_probe_in_use_not_recommended(self):
+        an = r.analyze(self.build())
+        an.candidates[0].probe = "사용중(11:11:11:11:11:11)"
+        self.assertIsNone(an.best())
+
+    def test_dhcp_detect(self):
+        obs = r.Observer({MY}, verbose=False)
+        p = (Ether(src=GW_MAC, dst="ff:ff:ff:ff:ff:ff") / IP(src="192.168.0.1", dst="255.255.255.255")
+             / UDP(sport=67, dport=68) / BOOTP(op=2, yiaddr="192.168.0.50")
+             / DHCP(options=[("message-type", "offer"), ("server_id", "192.168.0.1"),
+                             ("router", "192.168.0.1"), ("subnet_mask", "255.255.255.0"),
+                             ("name_server", "192.168.0.1"), "end"]))
+        obs.handle(Ether(bytes(p)))
+        self.assertEqual(obs.dhcp_servers["192.168.0.1"]["router"], "192.168.0.1")
+        self.assertEqual(r.analyze(obs).gateway, "192.168.0.1")
+
+    def test_prefix(self):
+        self.assertEqual(r.suggest_prefix(GW, OLD, []), 24)                      # 같은 /24 → /24
+        self.assertEqual(r.suggest_prefix("10.0.0.1", "10.0.1.5", []), 23)
+        self.assertEqual(r.suggest_prefix("10.0.0.1", "10.0.3.5", ["10.0.0.9"]), 22)
+        self.assertEqual(r.prefix_to_mask(23), "255.255.254.0")
+
+    def test_burst(self):
+        self.assertEqual(r.max_burst([0, 1, 2, 30, 31, 32, 33]), 4)
+
+    def test_netsh(self):
+        cmds = r.netsh_cmds("이더넷 2", OLD, "255.255.255.0", GW, ["168.126.63.1", "8.8.8.8"])
+        self.assertEqual(cmds[0], ["netsh", "interface", "ipv4", "set", "address", "이더넷 2",
+                                   "static", OLD, "255.255.255.0", GW])
+        self.assertIn('"이더넷 2" static', r.show_cmd(cmds[0]))
+        self.assertEqual(cmds[1][5:], ["이더넷 2", "static", "168.126.63.1", "primary", "validate=no"])
+
+
+if __name__ == "__main__":
+    unittest.main()
