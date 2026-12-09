@@ -102,9 +102,15 @@ class TestRobustness(unittest.TestCase):
         native = {a.name: a for a in r._win_adapters_native()}
         rows = r._powershell_json("Get-NetAdapter | Select-Object Name,Status,MacAddress", timeout=120)
         self.assertTrue(rows)
-        for row in rows:
-            name = row["Name"]
-            self.assertIn(name, native)
-            self.assertEqual(native[name].mac, r.norm_mac(row["MacAddress"]))
-            if row["Status"] == "Up":
-                self.assertTrue(native[name].up)
+        ps = {row["Name"]: row for row in rows}
+        # Get-NetAdapter 는 TCP/IP 가 바인딩되지 않은 어댑터(예: Hyper-V 스위치에 묶인 NIC)도 보여주지만
+        # GetAdaptersAddresses 는 IP 스택에 붙은 것만 준다. 공통 어댑터의 값이 일치하는지로 레이아웃을 검증.
+        common = set(native) & set(ps)
+        self.assertTrue(common, f"공통 어댑터 없음: native={list(native)} ps={list(ps)}")
+        for name in common:
+            self.assertEqual(native[name].mac, r.norm_mac(ps[name]["MacAddress"]), name)
+            self.assertEqual(native[name].up, ps[name]["Status"] == "Up", name)
+        # 이더넷/와이파이 어댑터는 반드시 Get-NetAdapter 에도 있어야 함 (이름을 엉뚱하게 읽지 않았는지)
+        for name, a in native.items():
+            if "(IfType" not in a.description:
+                self.assertIn(name, ps)
