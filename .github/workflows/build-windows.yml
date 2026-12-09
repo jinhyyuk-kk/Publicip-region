@@ -38,11 +38,13 @@ jobs:
           findstr /C:"Up" smoke.txt || (echo NO ADAPTER LISTED & exit 1)
 
       - name: Smoke test - sniff path without Npcap
-        shell: cmd
+        shell: pwsh
         run: |
-          echo n| dist\StaticIPFinder.exe --timeout 3 > smoke2.txt 2>&1
-          type smoke2.txt
-          findstr /C:"Npcap" smoke2.txt || (echo NPCAP CHECK MISSING & exit 1)
+          $n = (Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1).Name
+          "n" | & .\dist\StaticIPFinder.exe --iface "$n" --timeout 3 *> smoke2.txt
+          Get-Content smoke2.txt -Encoding utf8
+          if (-not (Select-String -Path smoke2.txt -Pattern 'Npcap' -Quiet)) { Write-Error "NPCAP CHECK MISSING"; exit 1 }
+          exit 0
 
       - uses: actions/upload-artifact@v4
         with:

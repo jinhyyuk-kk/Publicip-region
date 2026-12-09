@@ -482,6 +482,23 @@ def report_and_apply(an: Analysis, adapter: Adapter | None, apply: bool | None) 
 # main
 # ---------------------------------------------------------------------------
 
+def pick_adapter_manually(adapters: list[Adapter]) -> Adapter | None:
+    """자동 판별에 실패했을 때(예: USB 랜 어댑터가 가상으로 분류) 연결된 어댑터 중 직접 선택"""
+    up = [a for a in adapters if a.up]
+    if not up or not sys.stdin or not sys.stdin.isatty():
+        return None
+    print("  자동으로 고르지 못했지만 연결(Up)된 어댑터가 있습니다. 랜선이 꽂힌 어댑터를 고르세요:")
+    for i, a in enumerate(up, 1):
+        print(f"    {i}) {a.name}  - {a.description}")
+    try:
+        choice = input("  번호 (엔터=취소): ").strip()
+    except EOFError:
+        return None
+    if choice.isdigit() and 1 <= int(choice) <= len(up):
+        return up[int(choice) - 1]
+    return None
+
+
 def ensure_capture_driver() -> bool:
     if IS_WINDOWS and not os.path.exists(NPCAP_DLL):
         print("\n  [X] 패킷 감청 드라이버 Npcap 이 설치되어 있지 않습니다.")
@@ -510,6 +527,8 @@ def run(args) -> int:
         adapter = diagnose_link(adapters)
     if args.check_only:
         return 0 if adapter else 2
+    if adapter is None:
+        adapter = pick_adapter_manually(adapters)
     if adapter is None:
         print("  링크가 올라온 뒤(랜 포트 불이 켜진 뒤) 다시 실행하세요.")
         return 2
