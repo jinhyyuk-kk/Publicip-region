@@ -3,6 +3,7 @@ name: build-windows-exe
 on:
   push:
     branches: ["**"]
+    paths-ignore: ["release/**"]
   workflow_dispatch:
 
 permissions:
